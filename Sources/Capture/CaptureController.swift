@@ -55,8 +55,19 @@ final class CaptureController {
                 return
             }
             let format = UserDefaults.standard.string(forKey: "capture.videoFormat") ?? "mp4"
-            VideoRemuxer.remuxIfNeeded(url, to: format) { [weak self] finalURL in
-                self?.runOutputPipeline(tempURL: finalURL, kind: .recording)
+            guard !UserDefaults.standard.bool(forKey: "capture.showPreviewAfter") else {
+                // Keep computer sound and mic as separate tracks for the review toggles.
+                VideoRemuxer.remuxIfNeeded(url, to: format) { [weak self] finalURL in
+                    self?.runOutputPipeline(tempURL: finalURL, kind: .recording)
+                }
+                return
+            }
+            // No review: mix both into one track now (players play only the first).
+            let mixed = url.deletingLastPathComponent().appendingPathComponent(
+                "fuse-recording-\(UUID().uuidString).\(format == "mp4" ? "mp4" : "mov")")
+            VideoExporter.export(source: url, range: nil, audioTracks: [0, 1], to: mixed) { [weak self] ok in
+                if ok { try? FileManager.default.removeItem(at: url) }
+                self?.runOutputPipeline(tempURL: ok ? mixed : url, kind: .recording)
             }
         }
         hud.onStop = { [weak self] in self?.recorder.stop() }
@@ -224,6 +235,10 @@ final class CaptureController {
                                         review: CaptureReviewWindowController) {
         state?.player.pause()
         let trim = state?.pendingTrim
+        let audio = state?.keptAudio ?? []
+        let rewrite = state.map {
+            VideoExporter.needsRewrite(trim: trim, trackCount: $0.audioTrackCount, kept: audio)
+        } ?? false
 
         func finish(copying fileURL: URL?) {
             if action.copiesToClipboard, let fileURL {
@@ -234,9 +249,9 @@ final class CaptureController {
         }
 
         if action.keepsFile {
-            if let trim {
-                VideoExporter.trimInPlace(url: url, range: trim) { _ in
-                    finish(copying: url)   // trim failure still keeps the original
+            if rewrite {
+                VideoExporter.rewriteInPlace(url: url, range: trim, audioTracks: audio) { _ in
+                    finish(copying: url)   // export failure still keeps the original
                 }
             } else {
                 finish(copying: url)
@@ -254,9 +269,10 @@ final class CaptureController {
         // moves to the app-managed staging folder, where it lives exactly as
         // long as its clipboard-history entry does (see ClipboardStaging).
         do {
-            if let trim {
+            if rewrite {
                 let staged = try ClipboardStaging.reserveURL(forFileName: url.lastPathComponent)
-                VideoExporter.exportTrimmed(source: url, range: trim, to: staged) { [weak self] ok in
+                VideoExporter.export(source: url, range: trim, audioTracks: audio,
+                                     to: staged) { [weak self] ok in
                     self?.trashCapture(at: url)
                     finish(copying: ok ? staged : nil)
                 }

@@ -1,0 +1,30 @@
+# Builds Fuse on a GitHub Mac (Xcode) and uploads the unsigned app.
+# Sign it locally: codesign --force --deep --options runtime \
+#   --entitlements Fuse.entitlements --sign "Apple Development: …" Fuse.app
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen generate
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project Fuse.xcodeproj -scheme Fuse -configuration Release \
+            -derivedDataPath .build-release CODE_SIGN_IDENTITY="" CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | grep -E 'error:|warning: .*Capture/|BUILD' || true
+          test -d .build-release/Build/Products/Release/Fuse.app
+      - name: Test
+        run: |
+          set -o pipefail
+          xcodebuild -project Fuse.xcodeproj -scheme Fuse -derivedDataPath .build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | grep -E 'error:|failed|passed|TEST' | tail -80
+      - run: ditto -c -k --keepParent .build-release/Build/Products/Release/Fuse.app Fuse.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Fuse
+          path: Fuse.zip
+          retention-days: 7

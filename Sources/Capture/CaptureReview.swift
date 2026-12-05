@@ -10,23 +10,48 @@ final class ReviewActionRelay: ObservableObject {
     var onAction: ((ReviewAction) -> Void)?
 }
 
-/// Trim state for the recording review: player + fractional start/end.
+/// Trim + audio state for the recording review: player, fractional
+/// start/end, and which audio tracks to keep (computer sound, microphone).
 final class VideoReviewState: ObservableObject {
     let fileURL: URL
     let player: AVPlayer
     @Published var start: Double = 0
     @Published var end: Double = 1
     @Published var durationSeconds: Double = 0
+    @Published var audioTrackCount = 0
+    @Published var keepComputerAudio = true { didSet { muteDroppedAudio() } }
+    @Published var keepMicrophone = true { didSet { muteDroppedAudio() } }
+    private var audioTracks: [AVAssetTrack] = []
 
     init(fileURL: URL) {
         self.fileURL = fileURL
         self.player = AVPlayer(url: fileURL)
         Task { @MainActor in
-            let asset = AVURLAsset(url: fileURL)
+            guard let asset = self.player.currentItem?.asset else { return }
             if let duration = try? await asset.load(.duration) {
                 self.durationSeconds = duration.seconds
             }
+            self.audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            self.audioTrackCount = self.audioTracks.count
         }
+    }
+
+    /// Indices of the audio tracks Save keeps (mixed into one track).
+    var keptAudio: [Int] {
+        VideoExporter.keptAudioTracks(trackCount: audioTrackCount,
+                                      computer: keepComputerAudio, microphone: keepMicrophone)
+    }
+
+    /// The preview plays what Save will keep.
+    private func muteDroppedAudio() {
+        let kept = keptAudio
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = audioTracks.enumerated().map { index, track in
+            let params = AVMutableAudioMixInputParameters(track: track)
+            params.setVolume(kept.contains(index) ? 1 : 0, at: .zero)
+            return params
+        }
+        player.currentItem?.audioMix = mix
     }
 
     /// nil when the sliders are at (effectively) full range or the range is
@@ -134,6 +159,23 @@ struct VideoReviewView: View {
                 Slider(value: $state.start, in: 0...1) { Text("Start") }
                 Slider(value: $state.end, in: 0...1) { Text("End") }
                 Text(timeLabel(state.end)).monospacedDigit()
+            }
+            if state.audioTrackCount > 0 {
+                HStack(spacing: 16) {
+                    if state.audioTrackCount > 1 {
+                        Toggle(isOn: $state.keepComputerAudio) {
+                            Label("Computer audio", systemImage: "speaker.wave.2")
+                        }
+                        Toggle(isOn: $state.keepMicrophone) {
+                            Label("Microphone", systemImage: "mic")
+                        }
+                    } else {
+                        Toggle(isOn: $state.keepComputerAudio) {
+                            Label("Sound", systemImage: "speaker.wave.2")
+                        }
+                    }
+                    Spacer()
+                }
             }
             ReviewActionBar(onAction: onAction)
         }

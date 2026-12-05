@@ -14,7 +14,7 @@ enum RecordingStateMachine {
         case regionCancelled  // picker Esc / armed-HUD Cancel button
         case startRequested   // armed-HUD Start button
         case stopRequested    // HUD Stop button
-        case processExited    // screencapture terminated (any reason)
+        case processExited    // recorder finished (any reason)
     }
 
     enum Action: Equatable {
@@ -52,14 +52,16 @@ enum RecordingStateMachine {
     }
 }
 
-/// Owns the screen-recording flow: region picker → screencapture -v process
-/// → SIGINT to stop → finished-file callback. Impure shell around the pure
+/// Owns the screen-recording flow: region picker → ScreenRecorder (macOS 15+:
+/// video + system audio + mic) or a screencapture -v -g process (macOS 14:
+/// video + mic) → stop → finished-file callback. Impure shell around the pure
 /// state machine above. Main-thread only (all entry points are UI events;
-/// the termination handler hops to main).
+/// recorder callbacks hop to main).
 final class RecordingService {
     private(set) var phase: RecordingStateMachine.Phase = .idle
     private let picker = RegionPicker()
     private var process: Process?
+    private var screenRecorder: AnyObject?   // ScreenRecorder, macOS 15+
     private var outputURL: URL?
     private var pendingRegion: CGRect?   // Cocoa coords; nil = entire screen
     /// The confirmed selection (Cocoa coords) for HUD placement; survives
@@ -112,12 +114,17 @@ final class RecordingService {
         case .startProcess:
             startProcess()
         case .stopProcess:
-            process?.interrupt()   // SIGINT — screencapture finalizes the .mov
+            if #available(macOS 15.0, *), let recorder = screenRecorder as? ScreenRecorder {
+                recorder.stop()
+            } else {
+                process?.interrupt()   // SIGINT — screencapture finalizes the .mov
+            }
         case .finalize:
             picker.dismiss()        // overlay stays up through recording; drop it now
             currentRegion = nil
             let url = outputURL
             process = nil
+            screenRecorder = nil
             outputURL = nil
             onFinished?(url)
         case .none:
@@ -129,17 +136,36 @@ final class RecordingService {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("fuse-recording-\(UUID().uuidString).mov")
         outputURL = url
+        let microphone = PermissionsService.microphoneStatus == .authorized
+        // Both recorders want GLOBAL points with TOP-LEFT origin.
+        let primaryHeight = NSScreen.screens[0].frame.height
+        let region = pendingRegion.map {
+            CaptureGeometry.topLeftRect(fromCocoaRect: $0, primaryScreenHeight: primaryHeight)
+        }
+        pendingRegion = nil
+
+        if #available(macOS 15.0, *) {
+            // Entire screen = the screen the picker was shown on (under the mouse).
+            let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+                ?? NSScreen.screens[0]
+            let rect = region ?? CaptureGeometry.topLeftRect(fromCocoaRect: screen.frame,
+                                                            primaryScreenHeight: primaryHeight)
+            let recorder = ScreenRecorder()
+            screenRecorder = recorder
+            recorder.start(rect: rect, to: url, microphone: microphone) { [weak self] in
+                self?.handle(.processExited)
+            }
+            Log.capture.info("recording started → \(url.path, privacy: .public)")
+            return
+        }
+
         var args = ["-v"]
-        if let cocoaRect = pendingRegion {
-            // screencapture -R wants GLOBAL points with TOP-LEFT origin.
-            let primaryHeight = NSScreen.screens[0].frame.height
-            let r = CaptureGeometry.topLeftRect(fromCocoaRect: cocoaRect,
-                                                primaryScreenHeight: primaryHeight)
+        if microphone { args.append("-g") }   // default input; no system audio before macOS 15
+        if let r = region {
             args += ["-R", String(format: "%.0f,%.0f,%.0f,%.0f",
                                   r.minX, r.minY, r.width, r.height)]
         }
         args.append(url.path)
-        pendingRegion = nil
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
